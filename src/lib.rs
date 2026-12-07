@@ -1,242 +1,374 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-dependency-conflict-resolver: dependency conflict resolver component model.
+//! SigmaOS-dependency-conflict-resolver: apt dependency analysis.
 //!
-//! Real implementation: resolvers, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Inspired by `apt-cache depends(1)`/`apt-get -s` and Debian's
+//! `apt-rdepends`: parses dependency relations (Depends, PreDepends,
+//! Conflicts, Breaks, Replaces, Provides) and simulates installs to
+//! surface unmet dependencies and conflicts before they happen.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Resolver {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Dependency relation kinds from Debian policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Relation {
+    Depends,
+    PreDepends,
+    Conflicts,
+    Breaks,
+    Replaces,
+    Provides,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum DependencyConflictResolverError {
-    EmptyResolverName,
-    DuplicateResolver(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for DependencyConflictResolverError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Relation {
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::EmptyResolverName => write!(f, "resolver name must not be empty"),
-            Self::DuplicateResolver(id) => write!(f, "duplicate resolver {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Depends => "Depends",
+            Self::PreDepends => "PreDepends",
+            Self::Conflicts => "Conflicts",
+            Self::Breaks => "Breaks",
+            Self::Replaces => "Replaces",
+            Self::Provides => "Provides",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "Depends" => Some(Self::Depends),
+            "PreDepends" => Some(Self::PreDepends),
+            "Conflicts" => Some(Self::Conflicts),
+            "Breaks" => Some(Self::Breaks),
+            "Replaces" => Some(Self::Replaces),
+            "Provides" => Some(Self::Provides),
+            _ => None,
         }
     }
 }
 
-impl std::error::Error for DependencyConflictResolverError {}
+/// One dependency edge: `relation -> target` (target may be a `|` group,
+/// version constraint, or arch qualifier — kept raw).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepEdge {
+    pub relation: Relation,
+    /// Raw target spec, e.g. `libc6 (>= 2.34)`, `awk`, `mail-transport-agent`.
+    pub target: String,
+    /// `|`-prefixed alternative within a Depends group (apt-cache depends).
+    pub alternative: bool,
+}
 
-pub struct DependencyConflictResolver {
+/// Dependency set for one package (from `apt-cache depends` or `show`).
+#[derive(Debug, Clone, Default)]
+pub struct PackageDeps {
+    /// Package name this was collected for.
     pub name: String,
-    resolvers: BTreeMap<String, Resolver>,
-    events: BTreeMap<String, Event>,
+    /// Edges keyed by relation.
+    pub edges: Vec<DepEdge>,
 }
 
-impl DependencyConflictResolver {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            resolvers: BTreeMap::new(),
-            events: BTreeMap::new(),
+impl PackageDeps {
+    /// All targets for a relation.
+    pub fn targets(&self, rel: Relation) -> Vec<&str> {
+        self.edges
+            .iter()
+            .filter(|e| e.relation == rel)
+            .map(|e| e.target.as_str())
+            .collect()
+    }
+
+    /// Conflicting/breaking targets — what would block co-install.
+    pub fn conflicts_with(&self) -> Vec<&str> {
+        let mut out = self.targets(Relation::Conflicts);
+        out.extend(self.targets(Relation::Breaks));
+        out
+    }
+
+    /// Hard dependency targets (Depends + PreDepends, `|` alternatives
+    /// kept as one edge).
+    pub fn required(&self) -> Vec<&str> {
+        let mut out = self.targets(Relation::Depends);
+        out.extend(self.targets(Relation::PreDepends));
+        out
+    }
+}
+
+/// Parse `apt-cache depends <pkg>` output:
+/// `  Depends: libc6
+///    |Depends: libfoo
+///   Conflicts: bar`
+/// Continuation `|` prefix marks alternatives.
+pub fn parse_apt_depends(text: &str) -> PackageDeps {
+    let mut deps = PackageDeps::default();
+    let mut current_rel: Option<Relation> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
         }
-    }
-
-    pub fn add_resolver(&mut self, item: Resolver) -> Result<(), DependencyConflictResolverError> {
-        if item.name.trim().is_empty() {
-            return Err(DependencyConflictResolverError::EmptyResolverName);
-        }
-        let id = item.id.clone();
-        if self.resolvers.contains_key(&id) {
-            return Err(DependencyConflictResolverError::DuplicateResolver(
-                id.clone(),
-            ));
-        }
-        self.resolvers.insert(id, item);
-        Ok(())
-    }
-
-    pub fn resolver_count(&self) -> usize {
-        self.resolvers.len()
-    }
-
-    pub fn get_resolver(&self, id: &str) -> Option<&Resolver> {
-        self.resolvers.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), DependencyConflictResolverError> {
-        if event.subject.trim().is_empty() {
-            return Err(DependencyConflictResolverError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn resolvers(&self) -> impl Iterator<Item = &Resolver> {
-        self.resolvers.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.resolvers.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, DependencyConflictResolverError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(DependencyConflictResolverError::Io(e)),
+        // `|Depends: target` or `Depends: target`
+        let (alt, body) = if let Some(rest) = line.strip_prefix('|') {
+            (true, rest.trim_start())
+        } else {
+            (false, line)
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || DependencyConflictResolverError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_resolver(Resolver {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        if let Some((field, target)) = body.split_once(':') {
+            if let Some(rel) = Relation::parse(field.trim()) {
+                current_rel = Some(rel);
+                if !target.trim().is_empty() {
+                    deps.edges.push(DepEdge {
+                        relation: rel,
+                        target: target.trim().to_string(),
+                        alternative: alt,
+                    });
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+                continue;
             }
         }
-        Ok(store)
+        // Continuation line under a `|` field with no new field name.
+        if let (true, Some(rel)) = (alt, current_rel) {
+            deps.edges.push(DepEdge {
+                relation: rel,
+                target: body.to_string(),
+                alternative: true,
+            });
+        }
     }
+    deps
+}
+
+/// Parse `apt-cache show <pkg>` stanza fields (Depends:, Conflicts: etc.
+/// as comma-separated lists on one line).
+pub fn parse_apt_show_fields(text: &str) -> PackageDeps {
+    let mut deps = PackageDeps::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some((field, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(rel) = Relation::parse(field.trim()) else {
+            continue;
+        };
+        for item in rest.split(',') {
+            // `a | b` inside one field is an alternative group.
+            for (i, alt) in item.split('|').enumerate() {
+                let t = alt.trim();
+                if !t.is_empty() {
+                    deps.edges.push(DepEdge {
+                        relation: rel,
+                        target: t.to_string(),
+                        alternative: i > 0,
+                    });
+                }
+            }
+        }
+    }
+    deps
+}
+
+/// Result of `apt-get -s install <pkg>` simulation.
+#[derive(Debug, Clone, Default)]
+pub struct SimResult {
+    /// Packages apt would install (`Inst` lines).
+    pub to_install: Vec<String>,
+    /// Packages apt would remove (`Remv` lines).
+    pub to_remove: Vec<String>,
+    /// Packages kept back / not upgraded.
+    pub kept_back: Vec<String>,
+    /// Unmet-dependency error lines.
+    pub unmet: Vec<String>,
+    /// Packages "not going to be installed" (conflict side).
+    pub blocked: Vec<String>,
+    /// Summary line like "N upgraded, M newly installed".
+    pub summary: String,
+}
+
+impl SimResult {
+    /// True when the simulation surfaced dependency problems.
+    pub fn has_problems(&self) -> bool {
+        !self.unmet.is_empty() || !self.blocked.is_empty()
+    }
+}
+
+/// Parse `apt-get -s` output.
+pub fn parse_apt_simulation(text: &str) -> SimResult {
+    let mut r = SimResult::default();
+    let mut in_unmet = false;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let t = line.trim();
+        if t.is_empty() {
+            in_unmet = false;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Inst ") {
+            // Inst name (version repo [arch])
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() {
+                r.to_install.push(name.to_string());
+            }
+            in_unmet = false;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Remv ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() {
+                r.to_remove.push(name.to_string());
+            }
+            continue;
+        }
+        if t.starts_with("Conf ") {
+            continue; // configuration step, not interesting
+        }
+        if t.contains("The following packages have unmet dependencies") {
+            in_unmet = true;
+            continue;
+        }
+        if t.contains("but it is not going to be installed") {
+            // e.g. "  foo : Conflicts: bar"
+            let name = t.split(':').next().unwrap_or("").trim();
+            if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
+                // skip leading bullet/number chars
+                let name = name.trim_start_matches(|c: char| {
+                    !c.is_alphanumeric() && c != '-' && c != '_' && c != '+' && c != '.'
+                });
+                if !name.is_empty() {
+                    r.blocked.push(name.to_string());
+                }
+            }
+            continue;
+        }
+        if in_unmet {
+            r.unmet.push(t.to_string());
+            continue;
+        }
+        if t.contains("upgraded,") || t.contains("newly installed") {
+            r.summary = t.to_string();
+        }
+    }
+    r
+}
+
+/// Merge per-relation targets into a lookup map.
+pub fn group_by_relation(deps: &PackageDeps) -> BTreeMap<Relation, Vec<String>> {
+    let mut map: BTreeMap<Relation, Vec<String>> = BTreeMap::new();
+    for e in &deps.edges {
+        map.entry(e.relation).or_default().push(e.target.clone());
+    }
+    map
+}
+
+/// apt-cache binary (`$SIGMAOS_APT_CACHE` override).
+pub fn apt_cache_bin() -> String {
+    std::env::var("SIGMAOS_APT_CACHE").unwrap_or_else(|_| "apt-cache".into())
+}
+
+/// apt-get binary (`$SIGMAOS_APT_GET` override).
+pub fn apt_get_bin() -> String {
+    std::env::var("SIGMAOS_APT_GET").unwrap_or_else(|_| "apt-get".into())
+}
+
+fn run_stdout(bin: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run {bin}: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Err(format!(
+            "{bin} {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Live dependency query for a package (depends output).
+pub fn package_deps(name: &str) -> Result<PackageDeps, String> {
+    let text = run_stdout(&apt_cache_bin(), &["depends", name])?;
+    let mut d = parse_apt_depends(&text);
+    d.name = name.to_string();
+    Ok(d)
+}
+
+/// Live conflict/break query via `apt-cache show`.
+pub fn package_conflicts(name: &str) -> Result<Vec<String>, String> {
+    let text = run_stdout(&apt_cache_bin(), &["show", name])?;
+    let d = parse_apt_show_fields(&text);
+    Ok(d.conflicts_with().into_iter().map(str::to_string).collect())
+}
+
+/// Dry-run install simulation.
+pub fn simulate_install(name: &str) -> Result<SimResult, String> {
+    // -s simulate, -o Debug::NoLocking=1 to avoid lock contention,
+    // --no-install-recommends keeps the plan minimal.
+    let text = run_stdout(
+        &apt_get_bin(),
+        &[
+            "-s",
+            "-o",
+            "Debug::NoLocking=1",
+            "install",
+            "--no-install-recommends",
+            name,
+        ],
+    )?;
+    Ok(parse_apt_simulation(&text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_resolver(id: &str, name: &str) -> Resolver {
-        Resolver {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_depends_output() {
+        let text = "bash\n  Depends: libc6\n  Depends: libtinfo6\n  |Depends: libncursesw6\n  PreDepends: dash\n  Conflicts: bash-static\n";
+        let d = parse_apt_depends(text);
+        assert_eq!(d.targets(Relation::Depends).len(), 3);
+        assert_eq!(d.targets(Relation::PreDepends), vec!["dash"]);
+        assert_eq!(d.conflicts_with(), vec!["bash-static"]);
+        let alts: Vec<&DepEdge> = d.edges.iter().filter(|e| e.alternative).collect();
+        assert_eq!(alts.len(), 1);
+        assert_eq!(alts[0].target, "libncursesw6");
+        assert_eq!(alts[0].relation, Relation::Depends);
     }
 
     #[test]
-    fn test_create() {
-        let m = DependencyConflictResolver::new("DependencyConflictResolver");
-        assert_eq!(m.name, "DependencyConflictResolver");
-        assert_eq!(m.resolver_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_show_fields() {
+        let text = "Package: foo\nVersion: 1.0\nDepends: libc6 (>= 2.34), libbar | libbaz\nConflicts: oldfoo\nBreaks: ancient (< 1.0)\nProvides: virtual-foo\n";
+        let d = parse_apt_show_fields(text);
+        assert_eq!(d.targets(Relation::Conflicts), vec!["oldfoo"]);
+        assert_eq!(d.targets(Relation::Breaks), vec!["ancient (< 1.0)"]);
+        assert_eq!(d.targets(Relation::Provides), vec!["virtual-foo"]);
+        assert_eq!(d.required().len(), 3);
     }
 
     #[test]
-    fn test_add_resolver() {
-        let mut m = DependencyConflictResolver::new("DependencyConflictResolver");
-        m.add_resolver(sample_resolver("a1", "Alpha")).unwrap();
-        assert_eq!(m.resolver_count(), 1);
-        assert!(m.get_resolver("a1").is_some());
+    fn parse_simulation() {
+        let text = "Reading package lists... Done\n\
+                    The following packages will be REMOVED:\n\
+                      oldlib\n\
+                    The following NEW packages will be installed:\n\
+                      libnew foo\n\
+                    The following packages have unmet dependencies:\n\
+                      foo : Depends: libmissing (>= 2.0) but it is not installable\n\
+                    Inst libnew (1.0 repo [amd64])\n\
+                    Inst foo (2.0 repo [amd64])\n\
+                    Remv oldlib [1.0]\n\
+                    Conf foo (2.0 repo [amd64])\n\
+                    0 upgraded, 2 newly installed, 1 to remove and 0 not upgraded.\n";
+        let r = parse_apt_simulation(text);
+        assert_eq!(r.to_install, vec!["libnew", "foo"]);
+        assert_eq!(r.to_remove, vec!["oldlib"]);
+        assert_eq!(r.unmet.len(), 1);
+        assert!(r.has_problems());
+        assert!(r.summary.contains("newly installed"));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = DependencyConflictResolver::new("DependencyConflictResolver");
-        assert!(m.add_resolver(sample_resolver("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = DependencyConflictResolver::new("DependencyConflictResolver");
-        m.add_resolver(sample_resolver("x", "One")).unwrap();
-        assert!(m.add_resolver(sample_resolver("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = DependencyConflictResolver::new("DependencyConflictResolver");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn grouping_by_relation() {
+        let d = parse_apt_depends("x\n  Depends: a\n  Depends: b\n  Conflicts: c\n");
+        let g = group_by_relation(&d);
+        assert_eq!(g[&Relation::Depends].len(), 2);
+        assert_eq!(g[&Relation::Conflicts], vec!["c"]);
     }
 }

@@ -1,20 +1,19 @@
-//! SigmaOS-dependency-conflict-resolver — CLI over the persistent resolver store.
+//! SigmaOS-dependency-conflict-resolver — apt dependency CLI.
 //!
 //! Commands:
-//!   resolver add <id> <name> [kind] [detail]
-//!   resolver list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   deps <pkg>              — dependency relations (depends/conflicts/...)
+//!   conflicts <pkg>         — Conflicts+Breaks targets
+//!   simulate <pkg>          — apt-get -s install plan + problems
+//!   check <pkg>             — deps + simulate summary in one view
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_DEPENDENCY_CONFLICT_RESOLVER_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/dependency-conflict-resolver.db`.
+//! Backends: apt-cache / apt-get (env overrides SIGMAOS_APT_CACHE,
+//! SIGMAOS_APT_GET).
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use dependency_conflict_resolver::{DependencyConflictResolver, Event, Resolver};
+use dependency_conflict_resolver::{
+    group_by_relation, package_conflicts, package_deps, simulate_install,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-dependency-conflict-resolver: {msg}");
@@ -23,53 +22,33 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-dependency-conflict-resolver [--store PATH] <command>\n\
+        "usage: sigmaos-dependency-conflict-resolver <command>\n\
          \n\
          commands:\n\
-         \x20 resolver add <id> <name> [kind] [detail]\n\
-         \x20 resolver list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 deps <pkg>\n\
+         \x20 conflicts <pkg>\n\
+         \x20 simulate <pkg>\n\
+         \x20 check <pkg>"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_DEPENDENCY_CONFLICT_RESOLVER_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/dependency-conflict-resolver.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME").ok().map(|h| {
-                PathBuf::from(h).join(".local/state/sigmaos/dependency-conflict-resolver.db")
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("dependency-conflict-resolver.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
+fn print_deps(name: &str) -> Result<(), String> {
+    let mut deps = package_deps(name)?;
+    deps.name = name.to_string();
+    let groups = group_by_relation(&deps);
+    for (rel, targets) in groups {
+        println!("{}:", rel.as_str());
+        for t in targets {
+            let alt = deps
+                .edges
+                .iter()
+                .find(|e| e.relation == rel && e.target == t)
+                .is_some_and(|e| e.alternative);
+            println!("  {}{}", if alt { "| " } else { "  " }, t);
         }
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -77,88 +56,84 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some((cmd, rest)) = args.split_first() else {
+        usage();
     };
-    let mut store = match DependencyConflictResolver::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
+    let Some(pkg) = rest.first() else {
+        return fail(format!("usage: {cmd} <pkg>"));
     };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "resolver" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_resolver(Resolver {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for it in store.resolvers() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
+    match cmd.as_str() {
+        "deps" => match print_deps(pkg) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "conflicts" => match package_conflicts(pkg) {
+            Ok(list) => {
+                if list.is_empty() {
+                    println!("{pkg}: no Conflicts/Breaks entries");
+                } else {
+                    for c in list {
+                        println!("{c}");
+                    }
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "stats" => {
-            println!("resolvers: {}", store.resolver_count());
-            println!("events: {}", store.event_count());
+        "simulate" => match simulate_install(pkg) {
+            Ok(r) => {
+                println!("# install plan for {pkg}");
+                for p in &r.to_install {
+                    println!("+ {p}");
+                }
+                for p in &r.to_remove {
+                    println!("- {p}");
+                }
+                for u in &r.unmet {
+                    println!("! unmet: {u}");
+                }
+                for b in &r.blocked {
+                    println!("! blocked: {b}");
+                }
+                if !r.summary.is_empty() {
+                    println!("# {}", r.summary);
+                }
+                if r.has_problems() {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => fail(e),
+        },
+        "check" => {
+            let deps_ok = print_deps(pkg).is_ok();
+            match simulate_install(pkg) {
+                Ok(r) => {
+                    println!(
+                        "# {} install(s), {} removal(s), problems={}",
+                        r.to_install.len(),
+                        r.to_remove.len(),
+                        r.has_problems()
+                    );
+                    for u in &r.unmet {
+                        println!("! unmet: {u}");
+                    }
+                    if deps_ok && !r.has_problems() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    if !deps_ok {
+                        fail(format!("{pkg}: {e}"))
+                    } else {
+                        fail(e)
+                    }
+                }
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
