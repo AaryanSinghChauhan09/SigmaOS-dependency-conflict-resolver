@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-dependency-conflict-resolver — apt dependency CLI.
 //!
 //! Commands:
