@@ -21,17 +21,22 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-dependency-conflict-resolver <command>\n\
+const USAGE: &str = "usage: sigmaos-dependency-conflict-resolver <command>\n\
          \n\
          commands:\n\
          \x20 deps <pkg>\n\
          \x20 conflicts <pkg>\n\
          \x20 simulate <pkg>\n\
-         \x20 check <pkg>"
-    );
+         \x20 check <pkg>";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 fn print_deps(name: &str) -> Result<(), String> {
@@ -55,7 +60,7 @@ fn print_deps(name: &str) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
+        help();
     }
     let Some((cmd, rest)) = args.split_first() else {
         usage();
