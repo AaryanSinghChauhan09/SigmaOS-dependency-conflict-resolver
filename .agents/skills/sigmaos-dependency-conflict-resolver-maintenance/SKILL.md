@@ -1,6 +1,6 @@
 ---
 name: sigmaos-dependency-conflict-resolver-maintenance
-description: Maintain SigmaOS-dependency-conflict-resolver (system): Dependency Conflict Resolver
+description: "Maintain SigmaOS-dependency-conflict-resolver (system): Dependency Conflict Resolver"
 ---
 
 # SigmaOS-dependency-conflict-resolver Maintenance & Parity Skill
