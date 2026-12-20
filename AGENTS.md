@@ -1,4 +1,4 @@
-# AGENTS.md — SigmaOS-abs
+# AGENTS.md — SigmaOS-dependency-conflict-resolver
 
 ## Build & Test
 
