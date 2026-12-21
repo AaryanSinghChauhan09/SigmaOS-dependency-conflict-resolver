@@ -4,7 +4,7 @@ Dependency Conflict Resolver
 
 ## Overview
 
-`SigmaOS-dependency-conflict-resolver` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-dependency-conflict-resolver` — Dependency Conflict Resolver. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
