@@ -7,7 +7,7 @@ description = "Dependency Conflict Resolver"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-dependency-conflict-resolver"]
 depends_on = []
 
 [maturity]
