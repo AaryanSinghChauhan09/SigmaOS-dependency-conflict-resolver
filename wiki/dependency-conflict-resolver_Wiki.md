@@ -4,7 +4,7 @@ Dependency Conflict Resolver
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-dependency-conflict-resolver`
 - **Maturity:** Implemented
 - **Language:** rust
 
