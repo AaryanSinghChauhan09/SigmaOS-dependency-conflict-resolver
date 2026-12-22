@@ -1,6 +1,6 @@
 # SigmaOS-dependency-conflict-resolver Component Wiki
 
-Dependency Conflict Resolver
+Apt dependency analysis.
 
 ## Component contract
 

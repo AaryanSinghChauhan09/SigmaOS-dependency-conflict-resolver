@@ -1,6 +1,6 @@
 # SigmaOS-dependency-conflict-resolver
 
-- **Description:** Dependency Conflict Resolver
+- **Description:** Apt dependency analysis.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~520 non-empty LOC
 - **Tests:** `tests/` present

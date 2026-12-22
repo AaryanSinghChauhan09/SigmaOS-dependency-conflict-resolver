@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Dependency Conflict Resolver
+- **Description:** Apt dependency analysis.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-dependency-conflict-resolver` · Version `0.1.0` · Kind `package_infra` · Category `Package Infrastructure`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

@@ -7,7 +7,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-dependency-conflict-resolver
-- **Description:** Dependency Conflict Resolver
+- **Description:** Apt dependency analysis.
 - **Implementation:** Rust — 3 source file(s), ~530 LOC + 1 shell script(s), ~77 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
