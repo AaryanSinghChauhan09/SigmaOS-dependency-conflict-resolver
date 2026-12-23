@@ -20,7 +20,7 @@ Use this skill whenever modifying `SigmaOS-dependency-conflict-resolver` code, t
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 2 |
-| **Provides** | "component" |
+| **Provides** | "sigmaos-dependency-conflict-resolver" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
